@@ -1,0 +1,1 @@
+{"backend":"matlab","variant":"256x256","mode":"holdout","seed":2027,"total_images":10000,"duplicate_groups_count":4,"split_csv":"split-2027-matlab.csv","matlab_version":"9.12.0.1884302 (R2022a)"}

@@ -1,0 +1,55 @@
+{
+  "version": 2,
+  "dataset": "BOSSbase_1.01",
+  "seed": 2026,
+  "rng": "MATLAB twister + randperm",
+  "matlab_version": "9.12.0.1884302 (R2022a)",
+  "counts": {
+    "train": 6000,
+    "val": 1000,
+    "test": 3000
+  },
+  "unit": "source image ID; shared across all algorithms and payloads",
+  "sha256": {
+    "train": "378db6badd7c70bc0c178c54ce6930f637358194cde49baaa8b5f2045d43b0de",
+    "val": "126460e21b0a67ed3013df283b6d39c304f30ad27c0ddc4bc535ade8b38892d3",
+    "test": "84f72d7de74e7b8c2f1557ed7c47b0176927df35ab343f44cdd94be2bea21e64",
+    "cover_fingerprints": "5160f67c80e027cc294a910490ac555103c5f31b6d41ff14762a48a2902ba6b6"
+  },
+  "duplicate_groups": [
+    {
+      "ids": [
+        5344,
+        5539
+      ],
+      "pixel_sha256": "13c7cc95e00232a9746bf94470f0b5d8b8fbce84ef5381d1b297b53bd578e27f"
+    },
+    {
+      "ids": [
+        5341,
+        5536
+      ],
+      "pixel_sha256": "4a9ad24a09a0ab300f773407f9cab777d31ecdcd51b048b84363918678092880"
+    },
+    {
+      "ids": [
+        5342,
+        5537
+      ],
+      "pixel_sha256": "5ef44693c70793e2f48a34ecb5f842235665fda6e78a532dc4d886f7187b71e8"
+    },
+    {
+      "ids": [
+        5343,
+        5538
+      ],
+      "pixel_sha256": "7fe7f22617fecc386becbd4493b08c698e46e4f595c72f8baa6904fb2ef6c717"
+    }
+  ],
+  "pixel_hash_order": "uint8 pixels, MATLAB column-major",
+  "grouping": "Exact pixel duplicates stay together; deterministic singleton swaps preserve counts",
+  "backend": "matlab",
+  "mode": "holdout",
+  "variant": "256x256",
+  "split_csv": "split-2026-matlab.csv"
+}

@@ -1,0 +1,101 @@
+# TSS-StegNet CLI Hyperparameter Configuration
+# Used by `src/Model TSS-StegNet/cli.py`.
+# Jupyter notebooks in `src/Exp/` ignore this file and configure settings inline.
+
+experiment:
+  mode: independent             # independent | curriculum | cv
+  algorithms:
+    - S-UNIWARD
+  payloads:
+    - 0.4
+  dataset_variant: 256x256      # 256x256 | 256x256_mini | custom variant
+  backend: matlab               # matlab (must match preprocessed covers/stego/split)
+  split_mode: holdout           # holdout | cv_no_val | cv_with_val
+  split_file: auto              # auto -> split-<seed>...-<backend>.csv
+  cv_folds: 5
+  cv_with_val: false
+  seed: 2026
+  config_name: auto             # auto -> Config 1, Config 2, ...
+  existing_action: continue     # continue | restart | new_config | ask
+  init_from: null               # null for random weights, or path to .pt checkpoint
+
+# Used when experiment.mode == curriculum
+curriculum_stages:
+  - payload: 0.4
+    epochs: 120
+    lr: 0.0005
+    warmup_epochs: 5
+    early_stopping_skip_epochs: 60
+    early_stopping_patience: 20
+  - payload: 0.2
+    epochs: 70
+    lr: 0.0002
+    warmup_epochs: 3
+    early_stopping_skip_epochs: 35
+    early_stopping_patience: 20
+  - payload: 0.1
+    epochs: 110
+    lr: 0.00015
+    warmup_epochs: 3
+    early_stopping_skip_epochs: 55
+    early_stopping_patience: 20
+
+model:
+  srm_init: srm                # srm (30 normalized 5x5 SRM filters, Fridrich & Kodovsky 2012 / Ye-Net 2017) | random
+  srm_trainable: true
+  tlu_threshold: 3.0
+  stem_width: 24
+  stem_blocks: 3
+  width: 48
+  mid_channels: 96
+  feature_channels: 96
+  csp_blocks: 1
+  embed: 64
+  embed_norm: layer             # layer | batch
+  cov_dim: 16                   # 0 disables iSQRT-COV
+  dropout: 0.2
+  drop_path: 0.0
+  paired_dropout: true
+  gem_p: 2.5
+  normalization: batchrenorm    # batchrenorm | batch
+  renorm_momentum: 0.01
+  renorm_rmax: 3.0
+  renorm_dmax: 5.0
+
+training:
+  epochs: 150
+  batch_size: 32                # Total images per batch (16 cover+stego pairs)
+  optimizer: adamw              # adamw | adam | sgd | radam | rmsprop
+  lr: 0.0005
+  min_lr: 0.000001
+  momentum: 0.9
+  weight_decay: 0.0001
+  srm_lr_mult: 0.1              # Use 1.0 when training SRM filters from random init
+  betas: [0.9, 0.999]
+  grad_clip: 1.0
+  lr_scheduler: cosine          # cosine | static | step | multistep | plateau | linear
+  lr_step_size: 30
+  lr_gamma: 0.5
+  lr_milestones: [60, 100]
+  plateau_factor: 0.5
+  plateau_patience: 5
+  warmup_epochs: 5              # 0 disables warmup
+  aux_weight: 0.3
+  label_smoothing: 0.0
+  ema_decay: 0.995
+  renorm_warmup_epochs: 5
+  renorm_ramp_epochs: 15
+  early_stopping_skip_epochs: 75  # 0 starts monitoring from epoch 1
+  early_stopping_patience: 30     # 0 disables early stopping
+  select_metric: roc_auc           # roc_auc | accuracy | loss
+  amp: true
+  channels_last: true
+  train_eval_pairs: 0
+  memory_saver: balanced        # balanced | off
+  workers: 0
+  device: auto
+  log_every: 75
+
+testing:
+  run_after_train: true
+  checkpoint_selection: auto    # auto | best_roc-auc.pt | best_acc.pt | best_loss.pt | last.pt

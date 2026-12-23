@@ -1,0 +1,35 @@
+MIT License
+
+Copyright (c) 2026 Adnan Fauzan Ramdhani
+
+Applies to all TS-StegNet source code, CLI tools, preprocessing wrappers, and
+Jupyter notebooks in `src/`.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Third-Party Notices:
+- `src/Model TS-StegNet/SRM_Kernels.npy` encodes the 30 analytical 5x5 Spatial Rich
+  Model (SRM) high-pass filters from Fridrich & Kodovsky (IEEE TIFS, 2012),
+  adopted as trainable CNN front-end initialization following Ye et al. (Ye-Net,
+  IEEE TIFS, 2017); the `.npy` array file was obtained from the FA-CLNet
+  repository (Y. Li et al., J. Vis. Commun. Image Represent., vol. 111, 104525,
+  2025).
+- `src/Preprocessing/matlab/stego_tools/` redistributes reference MATLAB
+  steganography routines from DDE Binghamton University (Holub & Fridrich) and
+  Li et al. (IEEE ICIP, 2014) under their respective upstream academic terms.

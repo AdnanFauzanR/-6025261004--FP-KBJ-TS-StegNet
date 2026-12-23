@@ -1,0 +1,10 @@
+{
+  "include": [
+    "src"
+  ],
+  "extraPaths": [
+    "src/Model TSS-StegNet"
+  ],
+  "pythonVersion": "3.10",
+  "typeCheckingMode": "basic"
+}

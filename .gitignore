@@ -1,0 +1,59 @@
+# Python / Jupyter / IDE artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+*.egg-info/
+dist/
+build/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
+
+# Experiment outputs & checkpoints
+Result/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+
+# Large dataset media & archives (keep Dataset/Splits/ CSVs & Dataset/LICENSE)
+Dataset/BOSSBase/
+Dataset/Cover/
+Dataset/Stego/
+Dataset/_tar/
+*.pgm
+*.tar
+*.tar.gz
+*.zip
+
+# Non-TSS-StegNet models, baseline replications, and local research archives
+src/Model CBDI-SiaNet/
+CBDI-SiaNet-ID.md
+CBDI-SiaNet-ID.pdf
+src/Exp/CBDI_SiaNet_Experiment.ipynb
+src/Baselines/
+src/Exp/Replikasi_*.ipynb
+Code_TSNet/
+DDE-Net/
+FA-CLNet/
+Exp TSS-StegNet Final/
+Paper/
+Paper Referensi/
+TSS-StegNet-ID.md
+TSS-StegNet-EN.md
+TSS-StegNet-ID.pdf
+*.docx
+*.pdf

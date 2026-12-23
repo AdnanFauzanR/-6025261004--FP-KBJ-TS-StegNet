@@ -1,0 +1,28 @@
+{
+  "hill_repository": "daniellerch/aletheia-external-resources",
+  "hill_commit": "0b6b2674f685ebe3bad4fbbc3a07012033b7210b",
+  "hill_source_url": "https://raw.githubusercontent.com/daniellerch/aletheia-external-resources/0b6b2674f685ebe3bad4fbbc3a07012033b7210b/octave/code/HILL.m",
+  "sources": [
+    {
+      "algorithm": "WOW",
+      "original": "WOW_matlab\\matlab\\WOW.m",
+      "original_sha256": "42c84a2f301d6ed6bd14fd928a7942dbaa72639f3934f3ad0f4acfb6d333417a",
+      "adapted_sha256": "e08dc964a66ca9362857271924a347cebd006953e8e0529d19f2d205e115c6ad"
+    },
+    {
+      "algorithm": "S_UNIWARD",
+      "original": "S-UNIWARD_matlab\\matlab\\S_UNIWARD.m",
+      "original_sha256": "c69f7bab988d9bce33e7e3c601da1000ba17987c5844335ad9e681d010775a3a",
+      "adapted_sha256": "c92c5a2a2273964550edc16c16f801168916e561292b5f9887baa2f65491dadb"
+    },
+    {
+      "algorithm": "HILL",
+      "original": "stego_tools\\originals\\HILL.m",
+      "original_sha256": "3ea29b75d762f8dca3ac7ad4c4680d1e8befa850ebb9339f1dcc9c89dd3ca3b2",
+      "adapted_sha256": "5571d157ec2f67bef315b7e40641e3d499169a8781aff7bf9c3d57cd15eb97f6",
+      "previous_adapted_sha256": "cc09ba4941977c3d72497f7052f2254522b748676c4e49c8c4a7d7d1d5225a76",
+      "boundary_repair": "Infinite cost for -1 at pixel 0 and +1 at pixel 255; finite wet cost retained for other HILL costs."
+    }
+  ],
+  "adaptation_version": 2
+}

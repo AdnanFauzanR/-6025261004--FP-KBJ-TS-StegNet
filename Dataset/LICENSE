@@ -1,0 +1,19 @@
+Creative Commons Attribution 4.0 International (CC BY 4.0) + Third-Party Dataset Notice
+
+Copyright (c) 2026 Adnan Fauzan Ramdhani
+
+1. Split Manifests and Metadata Created in This Project (CC BY 4.0)
+   All split CSV/JSON files (`Dataset/Splits/`), cover index files
+   (`cover_index.csv`), fingerprint tables (`cover_fingerprints.csv`), and
+   stego generation logs (`generation.json`, `manifest.csv`) are licensed
+   under the Creative Commons Attribution 4.0 International License (CC BY 4.0).
+   Full legal code: https://creativecommons.org/licenses/by/4.0/legalcode
+
+2. Underlying Image Data (BOSSbase 1.01 Third-Party Terms)
+   The raw PGM photographs in `Dataset/BOSSBase/`, resized covers in
+   `Dataset/Cover/`, and generated stego derivatives in `Dataset/Stego/` are
+   based on BOSSbase 1.01 (P. Bas, T. Filler, and T. Pevny, "Break Our
+   Steganographic System: The Ins and Outs of Organizing BOSS," Information
+   Hiding, LNCS 6958, pp. 59-70, 2011). Upstream image rights belong to the
+   original BOSSbase authors and remain subject to academic research and
+   citation terms.
