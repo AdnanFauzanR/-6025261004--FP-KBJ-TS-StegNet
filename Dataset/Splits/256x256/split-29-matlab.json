@@ -1,0 +1,57 @@
+{
+  "version": 2,
+  "dataset": "BOSSbase_1.01",
+  "seed": 29,
+  "rng": "Python random.Random(29) group-aware",
+  "counts": {
+    "train": 6000,
+    "val": 1000,
+    "test": 3000
+  },
+  "unit": "source image ID; shared across all algorithms and payloads",
+  "sha256": {
+    "train": "5239a3200071f34970248743823d84db61fef487182a0b242fef2c401d3456cd",
+    "val": "6e7a64b5faa5186779302de8aac0f68e0dfecb4c778d19e50f51dd71749527c5",
+    "test": "84a28a53d1cfbe22c3e019d0e9b632eeca1528d8352d79b9a7ab53dbe455fc95",
+    "cover_fingerprints": "a8a4be483678b64f4d4570d71a6bb727101da69c7b286897f828aae60ba7d8e0"
+  },
+  "duplicate_groups": [
+    {
+      "ids": [
+        5341,
+        5536
+      ],
+      "pixel_sha256": "4a9ad24a09a0ab300f773407f9cab777d31ecdcd51b048b84363918678092880",
+      "split": "train"
+    },
+    {
+      "ids": [
+        5342,
+        5537
+      ],
+      "pixel_sha256": "5ef44693c70793e2f48a34ecb5f842235665fda6e78a532dc4d886f7187b71e8",
+      "split": "train"
+    },
+    {
+      "ids": [
+        5343,
+        5538
+      ],
+      "pixel_sha256": "7fe7f22617fecc386becbd4493b08c698e46e4f595c72f8baa6904fb2ef6c717",
+      "split": "train"
+    },
+    {
+      "ids": [
+        5344,
+        5539
+      ],
+      "pixel_sha256": "13c7cc95e00232a9746bf94470f0b5d8b8fbce84ef5381d1b297b53bd578e27f",
+      "split": "train"
+    }
+  ],
+  "grouping": "Exact pixel duplicates stay together; zero cross-split group overlap",
+  "backend": "matlab",
+  "mode": "holdout",
+  "variant": "256x256",
+  "split_csv": "split-29-matlab.csv"
+}

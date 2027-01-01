@@ -37,7 +37,7 @@ def _yaml_to_base_config(raw: dict[str, Any]) -> dict[str, Any]:
         split_mode=exp.get("split_mode", "holdout"),
         split_file=exp.get("split_file", "auto"),
         cv_folds=exp.get("cv_folds", 5),
-        seed=exp.get("seed", 2026),
+        seed=exp.get("seed", 29),
         config_name=exp.get("config_name", "auto"),
         existing_action=exp.get("existing_action", "continue"),
         init_from=exp.get("init_from"),
@@ -88,7 +88,7 @@ def main(argv: Iterable[str] | None = None):
 
     # test subcommand
     p_te = sub.add_parser("test", help="Evaluate an experiment folder or checkpoint on held-out test set")
-    p_te.add_argument("--experiment", type=Path, required=True, help="Path to Result/TS-StegNet-... folder or .pt file")
+    p_te.add_argument("--experiment", type=Path, required=True, help="Path to Result/TSS-StegNet-... folder or .pt file")
     p_te.add_argument("--checkpoint", type=str, default="auto", help="auto | best_roc-auc.pt | best_acc.pt | best_loss.pt | last.pt")
     p_te.add_argument("--dataset-root", type=Path, default=None)
     p_te.add_argument("--algorithm", type=str, default=None)

@@ -6,7 +6,8 @@ Artifacts are saved to ``Result/TSS-StegNet-<Algo>-<bpp>-<Seed> <Backend>-<Confi
                    train_vs_val_curves.png, checkpoints_metrics_comparison.png,
                    checkpoints_confusion_comparison.png, checkpoints_comparison.json
   - ``Testing/`` : test_metrics.json (Acc, ROC-AUC, TPR, FPR, TPR@FPR=0.05, P_E),
-                   predictions.csv, test_confusion_matrix.png, test_roc_curve.png
+                   predictions.csv (joint score + one pre-neck auxiliary score per path),
+                   test_confusion_matrix.png, test_roc_curve.png
 """
 from __future__ import annotations
 
@@ -95,6 +96,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "renorm_warmup_epochs": 5,
     "renorm_ramp_epochs": 15,
     "amp": True,
+    "amp_dtype": "auto",
     "channels_last": True,
     "memory_saver": "balanced",
     "workers": 0,
@@ -122,6 +124,7 @@ VOLATILE_KEYS = {
     "workers",
     "log_every",
     "memory_saver",
+    "amp_dtype",
     "channels_last",
     "max_eval_pairs",
     "init_from",
@@ -249,10 +252,29 @@ def _print(text: str) -> None:
     print(text.encode(encoding, errors="replace").decode(encoding), flush=True)
 
 
-def _autocast(device: str, enabled: bool) -> torch.autocast:
+def _resolve_amp_config(
+    device: str, amp: bool, amp_dtype: str = "auto"
+) -> tuple[torch.dtype, bool, bool, str]:
+    """Select fastest exact AMP precision: BF16 (no GradScaler) on Ampere/L4+, else FP16+GradScaler."""
+    if not (bool(amp) and device.startswith("cuda")):
+        return torch.float32, False, False, "FP32"
+    req = str(amp_dtype or "auto").strip().lower()
+    bf16_ok = bool(torch.cuda.is_bf16_supported())
+    if req == "bf16":
+        if bf16_ok:
+            return torch.bfloat16, True, False, "AMP BF16"
+        return torch.float16, True, True, "AMP FP16 (BF16 unsupported fallback)"
+    if req == "fp16":
+        return torch.float16, True, True, "AMP FP16"
+    if bf16_ok:
+        return torch.bfloat16, True, False, "AMP BF16"
+    return torch.float16, True, True, "AMP FP16"
+
+
+def _autocast(device: str, enabled: bool, dtype: torch.dtype = torch.float16) -> torch.autocast:
     return torch.autocast(
         device_type="cuda" if device.startswith("cuda") else "cpu",
-        dtype=torch.float16,
+        dtype=dtype,
         enabled=bool(enabled and device.startswith("cuda")),
     )
 
@@ -791,20 +813,27 @@ def evaluate(
     device: str,
     amp: bool = True,
     channels_last: bool = False,
+    amp_dtype: torch.dtype = torch.float16,
+    path_scores: dict[str, list[float]] | None = None,
 ) -> tuple[dict[str, Any], list[int], list[float], list[int]]:
+    """Score a loader; ``path_scores`` (if given) receives each path's auxiliary stego probabilities."""
     model.eval()
     logits_all: list[torch.Tensor] = []
     ids_all: list[torch.Tensor] = []
     aux_all: list[list[torch.Tensor]] = []
     for batch in loader:
         images, _, ids = to_device(batch, device, channels_last=channels_last)
-        with _autocast(device, amp):
+        with _autocast(device, amp, amp_dtype):
             logits, aux = model(images, return_aux=True)
         logits_all.append(logits.float().cpu())
         aux_all.append([a.float().cpu() for a in aux])
         ids_all.append(ids)
     metrics, labels, probabilities = logit_metrics(torch.cat(logits_all))
-    metrics["paths"] = path_metrics([torch.cat(parts) for parts in zip(*aux_all)], PATH_NAMES)
+    p_names = getattr(model, "path_names", PATH_NAMES)
+    aux_logits = [torch.cat(parts) for parts in zip(*aux_all)]
+    metrics["paths"] = path_metrics(aux_logits, p_names)
+    if path_scores is not None:
+        path_scores.update({n: a.softmax(dim=1)[:, 1].tolist() for n, a in zip(p_names, aux_logits)})
     return metrics, labels.tolist(), probabilities.tolist(), torch.cat(ids_all).tolist()
 
 
@@ -863,9 +892,10 @@ def score_train_subset(model: TSSStegNet, config: dict[str, Any], device: str) -
     logits_chunks: list[torch.Tensor] = []
     aux_all: list[list[torch.Tensor]] = []
     use_cl = bool(config.get("channels_last", False) and device.startswith("cuda"))
+    amp_dtype_t, use_amp_s, _, _ = _resolve_amp_config(device, config["amp"], config.get("amp_dtype", "auto"))
     for item in loader:
         images, _, _ = to_device(item, device, channels_last=use_cl)
-        with _autocast(device, config["amp"]):
+        with _autocast(device, use_amp_s, amp_dtype_t):
             main, aux = model(images, return_aux=True)
         logits_chunks.append(main.float().cpu())
         aux_all.append([a.float().cpu() for a in aux])
@@ -879,7 +909,8 @@ def score_train_subset(model: TSSStegNet, config: dict[str, Any], device: str) -
             last_fc.bias.add_(correction.to(last_fc.bias))
         logits = logits + correction
     metrics, _, _ = logit_metrics(logits)
-    metrics["paths"] = path_metrics([torch.cat(parts) for parts in zip(*aux_all)], PATH_NAMES)
+    p_names = getattr(model, "path_names", PATH_NAMES)
+    metrics["paths"] = path_metrics([torch.cat(parts) for parts in zip(*aux_all)], p_names)
     metrics.update(bias_shift=shift, pairs=len(indices))
     return metrics
 
@@ -1006,6 +1037,8 @@ def train_one_epoch(
     epoch: int,
     global_step: int,
     ema: WeightEMA | None = None,
+    amp_dtype: torch.dtype = torch.float16,
+    use_scaler: bool = True,
 ) -> tuple[dict[str, Any], int]:
     model.train()
     steps = len(loader)
@@ -1032,20 +1065,30 @@ def train_one_epoch(
         lr_ctrl.apply(optimizer, global_step)
         images, labels, _ = to_device(batch, device, channels_last=use_cl)
         optimizer.zero_grad(set_to_none=True)
-        with _autocast(device, use_amp):
+        with _autocast(device, use_amp, amp_dtype):
             logits_raw, aux_raw = model(images, return_aux=True)
         logits = logits_raw.float()
         aux_logits = [a.float() for a in aux_raw]
         loss, raw_ce, aux_val, mid_val = compute_training_loss(logits, labels, config, aux_logits)
-        cast(torch.Tensor, scaler.scale(loss)).backward()
-        scaler.unscale_(optimizer)
-        norm = torch.nn.utils.clip_grad_norm_(params, clip)
-        is_fin = torch.isfinite(norm)
-        norm_sum_t += torch.where(is_fin, norm.double(), norm_sum_t.new_zeros(()))
-        counted_t += is_fin.long()
-        skipped_t += (~is_fin).long()
-        scaler.step(optimizer)
-        scaler.update()
+        if use_scaler and scaler.is_enabled():
+            cast(torch.Tensor, scaler.scale(loss)).backward()
+            scaler.unscale_(optimizer)
+            norm = torch.nn.utils.clip_grad_norm_(params, clip)
+            is_fin = torch.isfinite(norm)
+            norm_sum_t += torch.where(is_fin, norm.double(), norm_sum_t.new_zeros(()))
+            counted_t += is_fin.long()
+            skipped_t += (~is_fin).long()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            norm = torch.nn.utils.clip_grad_norm_(params, clip)
+            is_fin = torch.isfinite(norm)
+            norm_sum_t += torch.where(is_fin, norm.double(), norm_sum_t.new_zeros(()))
+            counted_t += is_fin.long()
+            skipped_t += (~is_fin).long()
+            if bool(is_fin.item()):
+                optimizer.step()
         if ema is not None:
             ema.update(model)
         global_step += 1
@@ -1137,11 +1180,15 @@ def _path_lines(val: dict[str, Any], train_eval: dict[str, Any] | None = None) -
 
 
 def _regularization_text(config: dict[str, Any], model_config: dict[str, Any] | None = None) -> str:
-    m = dict(TSSStegNetConfig(**(model_config or config.get("model", {}))))
+    raw_mc = model_config or config.get("model", {})
+    filtered_mc = {k: v for k, v in raw_mc.items() if k in TSSStegNetConfig.DEFAULTS}
+    m = dict(TSSStegNetConfig(**filtered_mc))
     return (
-        f"srm {m['srm_init']}(train={m['srm_trainable']}) | "
+        f"arsitektur {m['architecture']} (content_prior={m['content_prior']}) | "
+        f"srm {m['srm_init']}(train={m['srm_trainable']}) | paths {list(m['active_paths'])} bineck={m['use_bineck']} | "
+        f"embed {m['embed']}({m['embed_norm']}) | cov_dim {m['cov_dim']} | "
         f"dropout head {m['dropout']:g} ({'paired' if m['paired_dropout'] else 'indep'}) | "
-        f"drop_path {m['drop_path']:g} | norm {m['normalization']} | embed {m['embed_norm']} | "
+        f"drop_path {m['drop_path']:g} | norm {m['normalization']} | "
         f"CE bantu λ={config.get('aux_weight', 0):g} | mid λ={config.get('midpoint_loss_weight', 0):g} | "
         f"WD {config['weight_decay']:g}"
     )
@@ -1174,7 +1221,7 @@ def format_epoch_report(history: list[dict[str, Any]], config: dict[str, Any], i
         "=" * 100,
         (
             f"[Epoch {entry['epoch']:03d}/{config['epochs']:03d}] | {config['algorithm']} {payload_tag(config['payload'])} | "
-            f"LR: {entry['lr']:.2e} | {'AMP FP16' if train.get('amp') else 'FP32'} | {MODEL_NAME} ({config.get('backend')})"
+            f"LR: {entry['lr']:.2e} | {entry.get('amp_label', 'AMP' if train.get('amp') else 'FP32')} | {MODEL_NAME} ({config.get('backend')})"
         ),
         "-" * 100,
         *rows,
@@ -1678,14 +1725,15 @@ def run_stage(config: dict[str, Any], out_dir: Path | str | None = None, on_epoc
     state: dict[str, Any] | None = None
     if last_path.is_file():
         state = load_checkpoint(last_path)
+        # Checked before reusing finished runs too, so results of another architecture are never relabelled.
+        if _comparable(state["config"]) != _comparable(config):
+            raise ValueError(
+                f"Existing checkpoint in {train_dir} has a different configuration or architecture. "
+                "Use another output folder, existing_action='restart', or 'new_config'."
+            )
         if state.get("finished"):
             print(f"[INFO] Training already complete ({state.get('stop_reason')}); reusing: {exp_dir}", flush=True)
             return stage_summary(exp_dir)
-        if _comparable(state["config"]) != _comparable(config):
-            raise ValueError(
-                f"Existing checkpoint in {train_dir} has a different configuration. "
-                "Use existing_action='restart' or 'new_config'."
-            )
 
     train_dir.mkdir(parents=True, exist_ok=True)
     seed_everything(config["seed"])
@@ -1697,8 +1745,10 @@ def run_stage(config: dict[str, Any], out_dir: Path | str | None = None, on_epoc
         model = model.to(memory_format=torch.channels_last)
         eval_model = eval_model.to(memory_format=torch.channels_last)
     optimizer = build_optimizer(model, config)
-    use_amp = bool(config["amp"] and device.startswith("cuda"))
-    scaler = _grad_scaler(use_amp)
+    amp_dtype_t, use_amp, use_scaler, amp_label = _resolve_amp_config(
+        device, config["amp"], config.get("amp_dtype", "auto")
+    )
+    scaler = _grad_scaler(use_scaler)
 
     train_loader, train_sampler = make_loader(
         config, "train", device=device, train=True, limit=config["max_train_pairs"]
@@ -1722,7 +1772,7 @@ def run_stage(config: dict[str, Any], out_dir: Path | str | None = None, on_epoc
     if state is not None:
         model.load_state_dict(state["train_model"])
         optimizer.load_state_dict(state["optimizer"])
-        if use_amp and state.get("scaler"):
+        if use_scaler and state.get("scaler"):
             scaler.load_state_dict(state["scaler"])
         lr_ctrl.load_state_dict(state.get("lr_ctrl"))
         history = state["history"]
@@ -1771,11 +1821,14 @@ def run_stage(config: dict[str, Any], out_dir: Path | str | None = None, on_epoc
         prep_time = time.time()
         val_metrics: dict[str, Any] | None = None
         if val_loader is not None:
-            val_metrics, _, _, _ = evaluate(eval_model, val_loader, device, use_amp, channels_last=use_cl)
+            val_metrics, _, _, _ = evaluate(
+                eval_model, val_loader, device, use_amp, channels_last=use_cl, amp_dtype=amp_dtype_t
+            )
         return train_eval, val_metrics, prep_time
 
     print(
         f"{MODEL_NAME} | {config['algorithm']} {payload_tag(config['payload'])} | "
+        f"paths={list(model.active_paths)} bineck={model.use_bineck} | {amp_label} | CL={use_cl} | "
         f"{train_pairs} train pairs"
         + (f", {val_sampler.count} val pairs" if val_loader is not None and val_sampler is not None else " (no val / OOF)")
         + f" | {steps} iter/epoch | {device_name} | {model_params:,} params | {gmac_per_image:.3f} GMAC",
@@ -1791,7 +1844,8 @@ def run_stage(config: dict[str, Any], out_dir: Path | str | None = None, on_epoc
             train_sampler.set_epoch(epoch)
             lr_used = lr_ctrl.lr_for_step(global_step)
             train_metrics, global_step = train_one_epoch(
-                model, train_loader, optimizer, scaler, lr_ctrl, config, device, epoch, global_step, ema
+                model, train_loader, optimizer, scaler, lr_ctrl, config, device, epoch, global_step, ema,
+                amp_dtype=amp_dtype_t, use_scaler=use_scaler,
             )
             t_train = time.time()
             raw_metrics: dict[str, Any] | None = None
@@ -1824,6 +1878,7 @@ def run_stage(config: dict[str, Any], out_dir: Path | str | None = None, on_epoc
                 "gmac_per_image": round(gmac_per_image, 4),
                 "model_state": eval_model.diagnostics(),
                 "model_config": dict(model.config),
+                "amp_label": amp_label,
             }
 
             is_best = False
@@ -1881,7 +1936,7 @@ def run_stage(config: dict[str, Any], out_dir: Path | str | None = None, on_epoc
                     "train_model": model.state_dict(),
                     "ema": ema.state_dict() if ema is not None else None,
                     "optimizer": optimizer.state_dict(),
-                    "scaler": scaler.state_dict(),
+                    "scaler": scaler.state_dict() if use_scaler else {},
                     "lr_ctrl": lr_ctrl.state_dict(),
                     "early_stopping": stopper.state,
                     "finished": is_last,
@@ -2096,7 +2151,14 @@ def test_checkpoint(
     if loader is None or test_sampler is None:
         raise ValueError("No test records found in selected split.")
 
-    metrics, labels, probs, ids = evaluate(model, loader, dev, eval_cfg["amp"])
+    amp_dtype_t, use_amp_t, _, _ = _resolve_amp_config(dev, eval_cfg["amp"], eval_cfg.get("amp_dtype", "auto"))
+    use_cl_t = bool(eval_cfg.get("channels_last", False) and dev.startswith("cuda"))
+    if use_cl_t:
+        model = model.to(memory_format=torch.channels_last)
+    path_scores: dict[str, list[float]] = {}
+    metrics, labels, probs, ids = evaluate(
+        model, loader, dev, use_amp_t, channels_last=use_cl_t, amp_dtype=amp_dtype_t, path_scores=path_scores
+    )
     val_thr = float(state.get("val_threshold", 0.5))
     at_val_thr = classification_metrics(labels, probs, threshold=val_thr)
 
@@ -2130,9 +2192,9 @@ def test_checkpoint(
     write_json(metrics_json, report)
     with (testing_dir / "predictions.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["image_id", "filename", "label", "probability_stego"])
-        for img_id, lbl, pr in zip(ids, labels, probs):
-            writer.writerow([img_id, id_to_name.get(int(img_id), f"{img_id}.pgm"), lbl, pr])
+        writer.writerow(["image_id", "filename", "label", "probability_stego", *(f"aux_{n}" for n in path_scores)])
+        for img_id, lbl, pr, *aux in zip(ids, labels, probs, *path_scores.values()):
+            writer.writerow([img_id, id_to_name.get(int(img_id), f"{img_id}.pgm"), lbl, pr, *aux])
 
     save_test_figures(
         labels,

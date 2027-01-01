@@ -5,7 +5,7 @@ pythonVersion = "3.10"
 [tool.pyrefly]
 search-path = [".", "src/Model TSS-StegNet"]
 project-includes = ["src"]
-project-excludes = ["Paper", "Dataset", "Result", "**/__pycache__"]
+project-excludes = ["Manuscript TSS-StegNet", "Paper Referensi", "Dataset", "Result", "**/__pycache__"]
 python-version = "3.10"
 
 [tool.pyrefly.errors]

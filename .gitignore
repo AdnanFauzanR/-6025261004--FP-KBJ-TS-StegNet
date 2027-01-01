@@ -21,7 +21,7 @@ Thumbs.db
 desktop.ini
 ~$*
 
-# Experiment outputs & checkpoints
+# Experiment outputs & checkpoints (local only)
 Result/
 *.pt
 *.pth
@@ -39,21 +39,15 @@ Dataset/_tar/
 *.tar.gz
 *.zip
 
-# Non-TSS-StegNet models, baseline replications, and local research archives
-src/Model CBDI-SiaNet/
-CBDI-SiaNet-ID.md
-CBDI-SiaNet-ID.pdf
-src/Exp/CBDI_SiaNet_Experiment.ipynb
+# Manuscript & local research archives (local only)
+Manuscript TSS-StegNet/
+Paper Referensi/
+*.docx
+*.pdf
+
+# Replicated baseline code & external repos (local only; GitHub tracks TSS-StegNet only)
 src/Baselines/
 src/Exp/Replikasi_*.ipynb
 Code_TSNet/
-DDE-Net/
 FA-CLNet/
-Exp TSS-StegNet Final/
-Paper/
-Paper Referensi/
-TSS-StegNet-ID.md
-TSS-StegNet-EN.md
-TSS-StegNet-ID.pdf
-*.docx
-*.pdf
+SiaStegNet/

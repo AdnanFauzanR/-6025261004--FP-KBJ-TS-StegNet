@@ -1,25 +1,26 @@
 """TSS-StegNet: Tri-Scale Spatial Steganalysis Network.
 
-Input image ``(B, 1, H, W)``, grayscale intensity ``0..255`` (default ``256x256``):
-  - SRMTLU            : 30 normalized 5x5 SRM high-pass filters -> TLU -> BatchRenorm2d
-  - SharedStem        : Full-resolution residual blocks -> AvgPool2d -> Conv3x3(s=1)
-  - MacroPath         : Full frame + CSP-VAM -> F1 (B, C, H/4, W/4)
-  - MesoPath          : Two horizontal halves (Siamese) + CSP-CBDI -> F2 (2B, C, H/4, W/8)
-  - MicroPath         : Four quadrants (Siamese) + CSP-LVG -> F3 (4B, C, H/8, W/8)
-  - RegionStatBiNeck  : Decoupled cross-scale bidirectional hierarchy (1 <-> 2 <-> 4)
-  - Head              : RegionGeMStd + lightweight iSQRT-COV (d=16) -> SharedPairDropout -> FC(2)
-  - Auxiliary Heads   : Pre-neck per-path supervision during training (unused at inference)
+Architecture (256x256 grayscale input, 594,773 train | 592,463 infer params | 4.7565 GMAC):
+  - SRMTLU            : 30 normalized 5x5 SRM filters with **ZeroMeanConv2d** -> TLU(3.0) -> BatchRenorm2d
+  - SharedStem        : full-resolution residual blocks -> AvgPool2d -> Conv3x3(s=1) -> ``48x128x128``
+  - Active Paths      : subset of Macro (CSP-VAM, 1x), Meso (Siamese CSP-CBDI, 2x),
+                        Micro (Siamese CSP-QLVG, 4x) at 64x64 equivalent resolution
+  - RegionStatBiNeck  : decoupled cross-scale bidirectional hierarchy (1 <-> 2 <-> 4)
+                        returning per-path maps ``n1 (B,96,64,64)``, ``n2 (2B,96,64,32)``, ``p3 (4B,96,32,32)``
+  - Head              : per-path RegionGeMStd -> 64-d LayerNorm projection +
+                        lightweight iSQRT-COV (d=16) -> 64-d projection -> Concat
+                        -> SharedPairDropout(0.2) -> FC(2)
+  - Auxiliary Heads   : pre-neck per-path supervision during training (unused at inference)
 
-The default ``srm_init='srm'`` initializes the front-end with the 30 analytical
-5x5 Spatial Rich Model (SRM) high-pass filters from Fridrich & Kodovsky
-(IEEE TIFS, 2012), adopted as trainable CNN front-end initialization following
-Ye-Net (Ye et al., IEEE TIFS, 2017). Weights are loaded from ``SRM_Kernels.npy``
-with an exact analytical fallback and normalized per kernel. Set
-``srm_init='random'`` to train the front-end filters from random initialization.
+Parameters (full 3-path): 594,773 train | 592,463 infer | 4.757 GMAC (256x256).
+ZeroMeanConv2d adds 0 parameters and 0 extra MACs while guaranteeing zero-sum high-pass
+SRM filters across all training updates and EMA copies. Q-LVG gates each quadrant pixel by
+both its 3x3 log-variance and its relative deviation from its own quadrant mean.
 """
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast, overload
 
@@ -29,11 +30,15 @@ import torch.nn.functional as F
 from torch import nn
 
 __all__ = [
+    "ALL_PATHS",
+    "ARCHITECTURE",
     "PATH_NAMES",
     "BatchRenorm1d",
     "BatchRenorm2d",
     "TSSStegNet",
     "TSSStegNetConfig",
+    "TSStegNet",
+    "TSStegNetConfig",
     "count_parameters",
     "estimate_gmacs",
     "inference_parameters",
@@ -42,8 +47,48 @@ __all__ = [
     "srm_kernels",
 ]
 
+ARCHITECTURE = "tss_stegnet"
+_COMPAT_ARCHITECTURES = (ARCHITECTURE, "s2_zero")
+ALL_PATHS = ("macro", "meso", "micro")
+_PATH_LABEL = {"macro": "makro", "meso": "meso", "micro": "mikro"}
+_PATH_REGIONS = {"macro": 1, "meso": 2, "micro": 4}
 PATH_NAMES = ("makro", "meso", "mikro")
 _SRM_NPY = Path(__file__).resolve().parent / "SRM_Kernels.npy"
+
+
+def _normalize_active_paths(paths: Iterable[str] | str | None) -> tuple[str, ...]:
+    if paths is None:
+        return ALL_PATHS
+    if isinstance(paths, str):
+        raw = [p.strip().lower() for p in paths.split(",") if p.strip()]
+    else:
+        raw = [str(p).strip().lower() for p in paths]
+    alias = {"makro": "macro", "mikro": "micro"}
+    mapped = [alias.get(p, p) for p in raw]
+    unknown = set(mapped) - set(ALL_PATHS)
+    if unknown:
+        raise ValueError(f"Unknown active_paths entries: {sorted(unknown)}; expected subset of {ALL_PATHS}.")
+    canonical = tuple(p for p in ALL_PATHS if p in mapped)
+    if not canonical:
+        raise ValueError("active_paths must contain at least one path from ('macro', 'meso', 'micro').")
+    return canonical
+
+
+def _reassemble_meso(x: torch.Tensor) -> torch.Tensor:
+    b = x.shape[0] // 2
+    return torch.cat((x[:b], x[b:]), dim=3)
+
+
+def _reassemble_micro(x: torch.Tensor) -> torch.Tensor:
+    b = x.shape[0] // 4
+    q1, q2, q3, q4 = x.split(b, dim=0)
+    return torch.cat((torch.cat((q1, q2), dim=3), torch.cat((q3, q4), dim=3)), dim=2)
+
+
+def _reassemble_3to2(x: torch.Tensor) -> torch.Tensor:
+    b = x.shape[0] // 4
+    q1, q2, q3, q4 = x.split(b, dim=0)
+    return torch.cat((torch.cat((q1, q3), dim=2), torch.cat((q2, q4), dim=2)), dim=0)
 
 
 # --------------------------------------------------------------------------- #
@@ -346,8 +391,16 @@ def _normalize_srm_init(value: str) -> str:
     return norm
 
 
+class ZeroMeanConv2d(nn.Conv2d):
+    """Convolution whose filters are always zero-mean, so smooth content cannot leak into TLU."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        weight = self.weight - self.weight.mean(dim=(1, 2, 3), keepdim=True)
+        return self._conv_forward(x, weight, self.bias)
+
+
 class SRMTLU(nn.Module):
-    """Normalized 5x5 SRM residual bank (reflection padded) -> TLU(x) = clamp(x, -T, T) -> BRN."""
+    """Normalized zero-mean 5x5 SRM residual bank (reflection padded) -> TLU(3.0) -> BRN."""
 
     def __init__(
         self,
@@ -358,7 +411,7 @@ class SRMTLU(nn.Module):
         super().__init__()
         self.threshold = float(threshold)
         self.srm_init = _normalize_srm_init(srm_init)
-        self.conv = nn.Conv2d(1, 30, 5, padding=2, padding_mode="reflect", bias=False)
+        self.conv = ZeroMeanConv2d(1, 30, 5, padding=2, padding_mode="reflect", bias=False)
         with torch.no_grad():
             if self.srm_init == "srm":
                 self.conv.weight.copy_(srm_kernels(normalize=True))
@@ -487,21 +540,25 @@ def local_variance(x: torch.Tensor) -> torch.Tensor:
 
 
 class LocalVarianceGate(nn.Module):
-    """Micro-path gate emphasizing 3x3 local variance peaks strictly inside each quadrant."""
+    """Quadrant-aware local variance gate (Q-LVG).
+
+    Each batch element is one image quadrant. A pixel is gated by its 3x3 log-variance and by how
+    that variance deviates from the mean of its own quadrant (zero cross-quadrant leakage).
+    """
 
     def __init__(self, channels: int):
         super().__init__()
-        self.conv = nn.Conv2d(channels, channels, 1, bias=False)
+        self.conv = nn.Conv2d(2 * channels, channels, 1, bias=False)
         self.bn = nn.BatchNorm2d(channels)
         self.scale = nn.Parameter(torch.tensor(0.5))
 
-    def _check_input_dim(self, x: torch.Tensor) -> None:
-        raise NotImplementedError
+    def gate(self, x: torch.Tensor) -> torch.Tensor:
+        var = torch.log1p(local_variance(x.to(torch.promote_types(x.dtype, torch.float32))))
+        relative = var - var.mean(dim=(2, 3), keepdim=True)
+        return torch.sigmoid(self.bn(self.conv(torch.cat((var, relative), dim=1).to(x.dtype))))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        mask = torch.sigmoid(self.bn(self.conv(local_variance(x))))
-        gate = (self.scale.to(x.dtype) * mask).to(x.dtype)
-        return torch.addcmul(x, x, gate)
+        return torch.addcmul(x, x, (self.scale.to(x.dtype) * self.gate(x)).to(x.dtype))
 
 
 class FastNormalizedFusion(nn.Module):
@@ -774,56 +831,115 @@ class Evidence(nn.Sequential):
 
 
 class RegionStatBiNeck(nn.Module):
-    """Decoupled cross-scale bidirectional neck linking Macro (64x64), Meso (2x64x32), Micro (4x32x32)."""
+    """Decoupled cross-scale bidirectional neck returning per-path refined maps."""
 
-    def __init__(self, channels: int):
+    def __init__(self, channels: int, active_paths: tuple[str, ...] = ALL_PATHS):
         super().__init__()
-        self.gate1 = RegionVarianceGate(channels)
-        self.gate2 = RegionVarianceGate(channels)
-        self.gate_1to3 = RegionVarianceGate(channels)
-        with torch.no_grad():
-            self.gate2.scale.fill_(0.25)
-            self.gate_1to3.scale.fill_(0.25)
-        self.evidence3 = Evidence(channels)
-        self.evidence2 = Evidence(channels)
-        self.fuse2 = FastNormalizedFusion(2)
-        self.fuse1 = FastNormalizedFusion(3)
+        self.active_paths = active_paths
+        if len(active_paths) < 2:
+            raise ValueError("RegionStatBiNeck requires at least 2 active paths.")
 
-    def forward(self, f1: torch.Tensor, f2: torch.Tensor, f3: torch.Tensor):
-        batch, half_w, half_h = f1.shape[0], f1.shape[3] // 2, f1.shape[2] // 2
-        # Top-down statistical modulation: Macro -> Meso, (Meso + Macro) -> Micro
-        parents_2 = torch.cat((f1[..., :half_w], f1[..., half_w:]), dim=0)
-        p2 = torch.addcmul(f2, f2, self.gate1(parents_2))
-        left, right = p2[:batch], p2[batch:]
-        parents_4 = torch.cat(
+        self.gate1: RegionVarianceGate | None = None
+        self.gate2: RegionVarianceGate | None = None
+        self.gate_1to3: RegionVarianceGate | None = None
+        self.evidence2: Evidence | None = None
+        self.evidence3: Evidence | None = None
+        self.fuse1: FastNormalizedFusion | None = None
+        self.fuse2: FastNormalizedFusion | None = None
+
+        if active_paths == ("macro", "meso", "micro"):
+            self.gate1 = RegionVarianceGate(channels)
+            self.gate2 = RegionVarianceGate(channels)
+            self.gate_1to3 = RegionVarianceGate(channels)
+            with torch.no_grad():
+                self.gate2.scale.fill_(0.25)
+                self.gate_1to3.scale.fill_(0.25)
+            self.evidence3 = Evidence(channels)
+            self.evidence2 = Evidence(channels)
+            self.fuse2 = FastNormalizedFusion(2)
+            self.fuse1 = FastNormalizedFusion(3)
+        elif active_paths == ("macro", "meso"):
+            self.gate1 = RegionVarianceGate(channels)
+            self.evidence2 = Evidence(channels)
+            self.fuse1 = FastNormalizedFusion(2)
+        elif active_paths == ("macro", "micro"):
+            self.gate_1to3 = RegionVarianceGate(channels)
+            self.evidence3 = Evidence(channels)
+            self.fuse1 = FastNormalizedFusion(2)
+        elif active_paths == ("meso", "micro"):
+            self.gate2 = RegionVarianceGate(channels)
+            self.evidence3 = Evidence(channels)
+            self.fuse2 = FastNormalizedFusion(2)
+        else:
+            raise ValueError(f"Unsupported active_paths combination: {active_paths}")
+
+    @staticmethod
+    def _split_4_from_meso(meso: torch.Tensor, batch: int) -> torch.Tensor:
+        half_h = meso.shape[2] // 2
+        left, right = meso[:batch], meso[batch:]
+        return torch.cat(
+            (left[:, :, :half_h], right[:, :, :half_h], left[:, :, half_h:], right[:, :, half_h:]),
+            dim=0,
+        )
+
+    @staticmethod
+    def _split_4_from_macro(macro: torch.Tensor) -> torch.Tensor:
+        half_h, half_w = macro.shape[2] // 2, macro.shape[3] // 2
+        return torch.cat(
             (
-                left[:, :, :half_h],
-                right[:, :, :half_h],
-                left[:, :, half_h:],
-                right[:, :, half_h:],
+                macro[:, :, :half_h, :half_w],
+                macro[:, :, :half_h, half_w:],
+                macro[:, :, half_h:, :half_w],
+                macro[:, :, half_h:, half_w:],
             ),
             dim=0,
         )
-        parents_1_to_4 = torch.cat(
-            (
-                f1[:, :, :half_h, :half_w],
-                f1[:, :, :half_h, half_w:],
-                f1[:, :, half_h:, :half_w],
-                f1[:, :, half_h:, half_w:],
-            ),
-            dim=0,
-        )
-        p3 = torch.addcmul(f3, f3, self.gate2(parents_4) + self.gate_1to3(parents_1_to_4))
 
-        # Bottom-up decoupled exact spatial reassembly: raw f3 -> (Meso, Macro)
-        q1, q2, q3, q4 = self.evidence3(f3).split(batch, dim=0)
-        evidence_3_to_2 = torch.cat((torch.cat((q1, q3), dim=2), torch.cat((q2, q4), dim=2)), dim=0)
-        n2 = self.fuse2(p2, evidence_3_to_2)
-        left_ev, right_ev = self.evidence2(n2).split(batch, dim=0)
-        evidence_2_to_1 = torch.cat((left_ev, right_ev), dim=3)
-        evidence_3_to_1 = torch.cat((torch.cat((q1, q2), dim=3), torch.cat((q3, q4), dim=3)), dim=2)
-        n1 = self.fuse1(f1, evidence_2_to_1, evidence_3_to_1)
-        return n1, n2, p3
+    def forward(self, feats: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        if self.active_paths == ("macro", "meso", "micro"):
+            assert self.gate1 and self.gate2 and self.gate_1to3 and self.evidence2 and self.evidence3 and self.fuse1 and self.fuse2
+            f1, f2, f3 = feats["macro"], feats["meso"], feats["micro"]
+            batch, half_w = f1.shape[0], f1.shape[3] // 2
+            parents_2 = torch.cat((f1[..., :half_w], f1[..., half_w:]), dim=0)
+            p2 = torch.addcmul(f2, f2, self.gate1(parents_2))
+            p3 = torch.addcmul(
+                f3,
+                f3,
+                self.gate2(self._split_4_from_meso(p2, batch)) + self.gate_1to3(self._split_4_from_macro(f1)),
+            )
+            ev3 = self.evidence3(f3)
+            e3_to_2 = _reassemble_3to2(ev3)
+            n2 = self.fuse2(p2, e3_to_2)
+            e2_to_1 = _reassemble_meso(self.evidence2(n2))
+            e3_to_1 = _reassemble_micro(ev3)
+            n1 = self.fuse1(f1, e2_to_1, e3_to_1)
+            return {"macro": n1, "meso": n2, "micro": p3}
+
+        if self.active_paths == ("macro", "meso"):
+            assert self.gate1 and self.evidence2 and self.fuse1
+            f1, f2 = feats["macro"], feats["meso"]
+            half_w = f1.shape[3] // 2
+            parents_2 = torch.cat((f1[..., :half_w], f1[..., half_w:]), dim=0)
+            p2 = torch.addcmul(f2, f2, self.gate1(parents_2))
+            e2_to_1 = _reassemble_meso(self.evidence2(p2))
+            n1 = self.fuse1(f1, e2_to_1)
+            return {"macro": n1, "meso": p2}
+
+        if self.active_paths == ("macro", "micro"):
+            assert self.gate_1to3 and self.evidence3 and self.fuse1
+            f1, f3 = feats["macro"], feats["micro"]
+            p3 = torch.addcmul(f3, f3, self.gate_1to3(self._split_4_from_macro(f1)))
+            e3_to_1 = _reassemble_micro(self.evidence3(f3))
+            n1 = self.fuse1(f1, e3_to_1)
+            return {"macro": n1, "micro": p3}
+
+        assert self.gate2 and self.evidence3 and self.fuse2
+        f2, f3 = feats["meso"], feats["micro"]
+        batch = f2.shape[0] // 2
+        p3 = torch.addcmul(f3, f3, self.gate2(self._split_4_from_meso(f2, batch)))
+        e3_to_2 = _reassemble_3to2(self.evidence3(f3))
+        n2 = self.fuse2(f2, e3_to_2)
+        return {"meso": n2, "micro": p3}
 
 
 # --------------------------------------------------------------------------- #
@@ -910,6 +1026,8 @@ class TSSStegNetConfig(dict[str, Any]):
     """Hyperparameter configuration stored inside checkpoints for reconstruction."""
 
     DEFAULTS: ClassVar[dict[str, Any]] = {
+        "architecture": ARCHITECTURE,
+        "content_prior": False,
         "srm_init": "srm",
         "srm_trainable": True,
         "tlu_threshold": 3.0,
@@ -919,6 +1037,8 @@ class TSSStegNetConfig(dict[str, Any]):
         "mid_channels": 96,
         "feature_channels": 96,
         "csp_blocks": 1,
+        "active_paths": ("macro", "meso", "micro"),
+        "use_bineck": True,
         "embed": 64,
         "embed_norm": "layer",
         "cov_dim": 16,
@@ -933,6 +1053,10 @@ class TSSStegNetConfig(dict[str, Any]):
         "renorm_dmax": 5.0,
     }
     CHECKPOINT_FALLBACK: ClassVar[dict[str, Any]] = {
+        "architecture": ARCHITECTURE,
+        "content_prior": False,
+        "active_paths": ("macro", "meso", "micro"),
+        "use_bineck": True,
         "embed_norm": "layer",
         "normalization": "batchrenorm",
         "cov_dim": 16,
@@ -944,12 +1068,21 @@ class TSSStegNetConfig(dict[str, Any]):
             raise ValueError(f"Unknown TSSStegNetConfig arguments: {sorted(unknown)}")
         merged = dict(self.DEFAULTS)
         merged.update(overrides)
+        merged["active_paths"] = _normalize_active_paths(merged["active_paths"])
+        merged["use_bineck"] = bool(merged["use_bineck"])
+        merged["srm_init"] = _normalize_srm_init(str(merged["srm_init"]))
+        merged["cov_dim"] = int(merged["cov_dim"])
+        merged["embed"] = int(merged["embed"])
         super().__init__(merged)
 
-        self["srm_init"] = _normalize_srm_init(str(self["srm_init"]))
-        self["cov_dim"] = int(self["cov_dim"])
+        if self["architecture"] not in _COMPAT_ARCHITECTURES:
+            raise ValueError(f"Expected architecture '{ARCHITECTURE}', got '{self['architecture']}'.")
+        if self["content_prior"] is not False:
+            raise ValueError("content_prior must be False: TSS-StegNet is 100% blind.")
         if self["embed_norm"] not in ("layer", "batch"):
             raise ValueError("embed_norm must be 'layer' or 'batch'.")
+        if self["embed"] < 1:
+            raise ValueError("embed must be >= 1.")
         if self["normalization"] not in ("batchrenorm", "batch"):
             raise ValueError("normalization must be 'batchrenorm' or 'batch'.")
         if self["cov_dim"] != 0 and self["cov_dim"] < 2:
@@ -961,10 +1094,7 @@ class TSSStegNetConfig(dict[str, Any]):
 
 
 class TSSStegNet(nn.Module):
-    """Tri-Scale Spatial Steganalysis Network.
-
-    Accepts tensors ``(B, 1, H, W)`` in pixel scale ``0..255`` with ``H, W`` multiples of 16.
-    """
+    """Tri-Scale Spatial Steganalysis Network."""
 
     MEMORY_MODES = ("off", "balanced")
     PATH_NAMES = PATH_NAMES
@@ -983,6 +1113,10 @@ class TSSStegNet(nn.Module):
         csp_blocks = cfg["csp_blocks"]
         classes = cfg["num_classes"]
         embed_dim = cfg["embed"]
+        self.active_paths: tuple[str, ...] = cfg["active_paths"]
+        self.path_names: tuple[str, ...] = tuple(_PATH_LABEL[p] for p in self.active_paths)
+        self.use_bineck: bool = bool(cfg["use_bineck"])
+        self.cov_dim: int = cfg["cov_dim"]
 
         self.srm = SRMTLU(
             threshold=cfg["tlu_threshold"],
@@ -990,13 +1124,18 @@ class TSSStegNet(nn.Module):
             trainable=cfg["srm_trainable"],
         )
         self.stem = SharedStem(30, cfg["stem_width"], cfg["stem_blocks"], width)
-        self.macro = MacroPath(width, mid, channels, csp_blocks, cfg["drop_path"])
-        self.meso = MesoPath(width, mid, channels, csp_blocks, cfg["drop_path"])
-        self.micro = MicroPath(width, mid, channels, csp_blocks, cfg["drop_path"])
-        self.neck = RegionStatBiNeck(channels)
-        self.pool = nn.ModuleList(RegionGeMStd(cfg["gem_p"]) for _ in range(3))
-        self.regions = (1, 2, 4)
-        self.cov_dim: int = cfg["cov_dim"]
+        self.macro: MacroPath | None = MacroPath(width, mid, channels, csp_blocks, cfg["drop_path"]) if "macro" in self.active_paths else None
+        self.meso: MesoPath | None = MesoPath(width, mid, channels, csp_blocks, cfg["drop_path"]) if "meso" in self.active_paths else None
+        self.micro: MicroPath | None = MicroPath(width, mid, channels, csp_blocks, cfg["drop_path"]) if "micro" in self.active_paths else None
+
+        self.neck: RegionStatBiNeck | None = (
+            RegionStatBiNeck(channels, active_paths=self.active_paths)
+            if (len(self.active_paths) >= 2 and self.use_bineck)
+            else None
+        )
+
+        self.regions: tuple[int, ...] = tuple(_PATH_REGIONS[p] for p in self.active_paths)
+        self.pool = nn.ModuleList(RegionGeMStd(cfg["gem_p"]) for _ in self.active_paths)
 
         embed_norm = nn.LayerNorm if cfg["embed_norm"] == "layer" else nn.BatchNorm1d
         self.embed = nn.ModuleList(
@@ -1015,11 +1154,11 @@ class TSSStegNet(nn.Module):
                 embed_norm(embed_dim),
                 nn.LeakyReLU(0.2),
             )
-            head_in_dim = 4 * embed_dim
+            head_in_dim = (len(self.active_paths) + 1) * embed_dim
         else:
             self.cov_pool = None
             self.cov_embed = None
-            head_in_dim = 3 * embed_dim
+            head_in_dim = len(self.active_paths) * embed_dim
 
         self.head = nn.Sequential(
             SharedPairDropout(cfg["dropout"], paired=bool(cfg["paired_dropout"])),
@@ -1027,7 +1166,7 @@ class TSSStegNet(nn.Module):
         )
         self.aux = nn.ModuleList(
             nn.Sequential(nn.BatchNorm1d(2 * channels), nn.Linear(2 * channels, classes))
-            for _ in range(3)
+            for _ in self.active_paths
         )
 
         self.reset_parameters()
@@ -1035,14 +1174,12 @@ class TSSStegNet(nn.Module):
             _use_batch_renorm(self, cfg)
 
     def configure_renorm(self, warmup_steps: int, ramp_steps: int) -> None:
-        """Synchronize Batch Renormalization warm-up and ramp schedules."""
         for module in self.modules():
             if isinstance(module, _BatchRenorm):
                 module.warmup_steps.fill_(int(warmup_steps))
                 module.ramp_steps.fill_(max(1, int(ramp_steps)))
 
     def reset_parameters(self) -> None:
-        """Initialize weights (preserves the normalized 30-filter SRM bank when ``srm_init=='srm'``)."""
         gate_convs = {
             id(m.conv) for m in self.modules() if isinstance(m, (CBDI, RegionVarianceGate, LocalVarianceGate))
         }
@@ -1075,15 +1212,30 @@ class TSSStegNet(nn.Module):
             if isinstance(aux, nn.Sequential) and isinstance(aux[-1], nn.Linear):
                 nn.init.normal_(aux[-1].weight, std=0.01)
 
-    def paths(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute full-resolution front-end and pre-neck Macro, Meso, Micro features."""
+    def _cov_map(self, maps: dict[str, torch.Tensor]) -> torch.Tensor:
+        if "macro" in maps:
+            return maps["macro"]
+        if "meso" in maps:
+            return _reassemble_meso(maps["meso"])
+        return _reassemble_micro(maps["micro"])
+
+    def paths(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
         saver = self.memory_saver != "off"
         t = self.stem(run_block(self.srm, x, saver), saver)
-        return self.macro(t), self.meso(t), self.micro(t)
+        out: dict[str, torch.Tensor] = {}
+        if self.macro is not None:
+            out["macro"] = self.macro(t)
+        if self.meso is not None:
+            out["meso"] = self.meso(t)
+        if self.micro is not None:
+            out["micro"] = self.micro(t)
+        return out
 
-    def pooled(self, features) -> list[torch.Tensor]:
-        """Apply region-aligned GeM + std pooling across Macro (1), Meso (2), and Micro (4)."""
-        return [_by_region(pool(f), regions) for pool, f, regions in zip(self.pool, features, self.regions)]
+    def pooled(self, features: dict[str, torch.Tensor]) -> list[torch.Tensor]:
+        return [
+            _by_region(pool(features[name]), regions)
+            for name, pool, regions in zip(self.active_paths, self.pool, self.regions)
+        ]
 
     @overload
     def forward(self, x: torch.Tensor, return_aux: Literal[False] = False) -> torch.Tensor: ...
@@ -1102,22 +1254,21 @@ class TSSStegNet(nn.Module):
         if x.dim() != 4 or x.shape[1] != 1 or x.shape[2] % 16 or x.shape[3] % 16:
             raise ValueError(f"Expected (B, 1, H, W) with H, W multiples of 16; got {tuple(x.shape)}")
         features = self.paths(x)
-        neck_out = self.neck(*features)
+        neck_out = self.neck(features) if self.neck is not None else features
         dtype = next(self.head.parameters()).dtype
         fused = [
             embed(v.flatten(1).to(dtype))
             for embed, v in zip(self.embed, self.pooled(neck_out))
         ]
         if self.cov_pool is not None and self.cov_embed is not None:
-            fused.append(self.cov_embed(self.cov_pool(neck_out[0]).to(dtype)))
+            fused.append(self.cov_embed(self.cov_pool(self._cov_map(neck_out)).to(dtype)))
         logits = self.head(torch.cat(fused, dim=1))
         if not return_aux:
             return logits
-        aux = [head(v.mean(dim=1).to(dtype)) for head, v in zip(self.aux, self.pooled(features))]
-        return logits, aux
+        aux_out = [head(v.mean(dim=1).to(dtype)) for head, v in zip(self.aux, self.pooled(features))]
+        return logits, aux_out
 
     def diagnostics(self) -> dict[str, Any]:
-        """Return compact learned diagnostic scalars for epoch reporting."""
         def rounded(vals: Any) -> list[float]:
             return [round(float(v), 3) for v in vals]
 
@@ -1127,48 +1278,57 @@ class TSSStegNet(nn.Module):
             if norms
             else {}
         )
-        gates: list[torch.Tensor] = [m.scale.detach() for m in self.meso.modules() if isinstance(m, CBDI)]
-        gates.extend(m.scale.detach() for m in self.micro.modules() if isinstance(m, LocalVarianceGate))
-        gates.extend([
-            self.neck.gate1.scale.detach(),
-            self.neck.gate2.scale.detach(),
-            self.neck.gate_1to3.scale.detach(),
-        ])
+        gates: list[torch.Tensor] = []
+        if self.meso is not None:
+            gates.extend(m.scale.detach() for m in self.meso.modules() if isinstance(m, CBDI))
+        if self.micro is not None:
+            gates.extend(m.scale.detach() for m in self.micro.modules() if isinstance(m, LocalVarianceGate))
+        fuse1_vals: list[float] = []
+        fuse2_vals: list[float] = []
+        if self.neck is not None:
+            for g in (self.neck.gate1, self.neck.gate2, self.neck.gate_1to3):
+                if g is not None:
+                    gates.append(g.scale.detach())
+            if self.neck.fuse1 is not None:
+                fuse1_vals = rounded(F.relu(self.neck.fuse1.weight.detach()))
+            if self.neck.fuse2 is not None:
+                fuse2_vals = rounded(F.relu(self.neck.fuse2.weight.detach()))
         gem_ps = [pool.p.detach() for pool in self.pool if isinstance(pool, RegionGeMStd)]
         return {
             "renorm": renorm,
             "gem_p": rounded(gem_ps),
-            "fuse1": rounded(F.relu(self.neck.fuse1.weight.detach())),
-            "fuse2": rounded(F.relu(self.neck.fuse2.weight.detach())),
+            "fuse1": fuse1_vals,
+            "fuse2": fuse2_vals,
             "gate_scale": rounded(gates),
         }
 
 
 def count_parameters(model: nn.Module, trainable_only: bool = True) -> int:
-    """Count total (or trainable) parameters in a PyTorch module."""
     if trainable_only:
         return sum(p.numel() for p in model.parameters() if p.requires_grad)
     return sum(p.numel() for p in model.parameters())
 
 
 def inference_parameters(model: TSSStegNet) -> int:
-    """Count parameters active during inference (excluding auxiliary training heads)."""
     return sum(
         p.numel() for name, p in model.named_parameters() if not name.startswith("aux.")
     )
 
 
 def parameter_table(model: TSSStegNet) -> list[tuple[str, int]]:
-    """Return block-by-block parameter breakdown for TSS-StegNet."""
     blocks: list[tuple[str, nn.Module]] = [
-        ("SRM-TLU-BRN", model.srm),
+        ("SRM-ZeroMean-TLU-BRN", model.srm),
         ("Shared Stem (full resolution)", model.stem),
-        ("Macro Path (CSP-VAM)", model.macro),
-        ("Meso Path (Siamese CSP-CBDI)", model.meso),
-        ("Micro Path (Siamese CSP-LVG)", model.micro),
-        ("Region Stat-BiNeck", model.neck),
-        ("GeM+Std Pooling", model.pool),
     ]
+    if model.macro is not None:
+        blocks.append(("Macro Path (CSP-VAM)", model.macro))
+    if model.meso is not None:
+        blocks.append(("Meso Path (Siamese CSP-CBDI)", model.meso))
+    if model.micro is not None:
+        blocks.append(("Micro Path (Siamese CSP-QLVG)", model.micro))
+    if model.neck is not None:
+        blocks.append(("Region Stat-BiNeck", model.neck))
+    blocks.append(("GeM+Std Pooling", model.pool))
     if model.cov_pool is not None and model.cov_embed is not None:
         blocks.append(("iSQRT-COV + Embed", nn.ModuleList([model.cov_pool, model.cov_embed])))
     blocks.append(("Embedding + Joint Head", nn.ModuleList([model.embed, model.head])))
@@ -1180,7 +1340,6 @@ def parameter_table(model: TSSStegNet) -> list[tuple[str, int]]:
 
 
 def estimate_gmacs(model: TSSStegNet, image_size: tuple[int, int] = (256, 256), include_aux: bool = False) -> float:
-    """Dynamically measure forward multiply-accumulate operations (GMAC) for a 1-image input."""
     macs = 0
     handles: list[Any] = []
 
@@ -1223,18 +1382,20 @@ def estimate_gmacs(model: TSSStegNet, image_size: tuple[int, int] = (256, 256), 
     return macs / 1e9
 
 
+
+# Backward-compatible aliases
+TSStegNet = TSSStegNet
+TSStegNetConfig = TSSStegNetConfig
+
 # --------------------------------------------------------------------------- #
 # Self-test: python tss_stegnet.py
 # --------------------------------------------------------------------------- #
-def self_test(device: str | None = None, batch_size: int = 8, verbose: bool = True, **overrides) -> TSSStegNet:
-    """Verify local-variance gradients, SRM filters, memory_saver equivalence,
-    tensor shapes, neck 1<->2<->4 region mapping, and forward/backward passes.
-    """
+def self_test(device: str | None = None, batch_size: int = 4, verbose: bool = True, **overrides: Any) -> TSSStegNet:
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     say = print if verbose else (lambda *a, **k: None)
     torch.manual_seed(0)
 
-    # 1. Exact double-precision gradcheck for LocalVariance
+    # 1. LocalVariance double-precision gradcheck
     probe = torch.randn(2, 3, 6, 5, dtype=torch.double, requires_grad=True)
     assert torch.autograd.gradcheck(local_variance, (probe,), eps=1e-6, atol=1e-5), "local_variance gradcheck failed"
     ref = (
@@ -1243,10 +1404,30 @@ def self_test(device: str | None = None, batch_size: int = 8, verbose: bool = Tr
     ).clamp_min(0)
     assert torch.allclose(local_variance(probe), ref, atol=1e-10)
 
-    # 2. SRM high-pass filters (30 normalized zero-sum kernels)
+    # 2. Normalized 30-kernel zero-sum SRM bank + ZeroMeanConv2d DC-rejection test
     bank = srm_kernels(normalize=True)
     assert bank.shape == (30, 1, 5, 5) and float(bank.sum(dim=(1, 2, 3)).abs().max()) < 1e-6
     assert torch.allclose(bank.abs().amax(dim=(1, 2, 3)), torch.ones(30), atol=1e-6)
+
+    dc_probe = SRMTLU(threshold=3.0).to(device)
+    with torch.no_grad():
+        dc_probe.conv.weight.add_(0.15)  # inject artificial DC drift
+        flat = torch.full((1, 1, 16, 16), 128.0, device=device)
+        dc_leak = float(dc_probe.conv(flat).abs().max())
+    assert dc_leak < 1e-4, f"ZeroMeanConv2d DC leak too high: {dc_leak}"
+    say(f"ZeroMeanConv2d DC-rejection verified (max leak={dc_leak:.2e} at DC=+0.15, I=128).")
+
+    # 2b. Q-LVG quadrant-isolation check (perturbing Q1 only changes Q1; Q2/Q3/Q4 unchanged)
+    qlvg = LocalVarianceGate(8).to(device).eval()
+    q_in = torch.randn(4, 8, 16, 16, device=device)
+    q_mod = q_in.clone()
+    q_mod[0, :, 2, 2] += 5.0
+    with torch.no_grad():
+        q_out = qlvg(q_in)
+        q_out_mod = qlvg(q_mod)
+    assert not torch.equal(q_out[0], q_out_mod[0]), "Q-LVG did not respond to Q1 perturbation"
+    assert torch.equal(q_out[1:], q_out_mod[1:]), "Q-LVG leaked Q1 perturbation into Q2/Q3/Q4"
+    say("Q-LVG quadrant isolation verified (Q1 changed, Q2/Q3/Q4 bit-exact).")
 
     # 3. memory_saver='balanced' vs 'off' exact gradient & BRN buffer equivalence
     ref_model = TSSStegNet(memory_saver="off", **overrides).double()
@@ -1271,57 +1452,78 @@ def self_test(device: str | None = None, batch_size: int = 8, verbose: bool = Tr
     for part in (0, 1):
         for name, val in results["off"][part].items():
             assert torch.allclose(val, results["balanced"][part][name], rtol=1e-6, atol=1e-9), name
-    say("Memory saver equivalence verified (identical gradients & BRN buffers).")
+    say("Memory saver equivalence verified.")
 
-    # 4. Instantiate configured model
+    # 4. Print default model breakdown + shape/region-isolation check
     model = TSSStegNet(**overrides).to(device)
     for name, count in parameter_table(model):
         say(f"  {name:<32} {count:>12,}")
     say(f"  Estimated GMAC (256x256)         {estimate_gmacs(model):>12.3f}")
 
-    # 5. Tensor shape + region mapping verification (64x64 / 2x64x32 / 4x32x32)
-    model.eval()
-    channels = model.config["feature_channels"]
-    h_out, half = 64, 32
-    x = torch.randint(0, 256, (2, 1, 256, 256), device=device).float()
-    with torch.no_grad():
-        f1, f2, f3 = model.paths(x)
-        n1, n2, n3 = model.neck(f1, f2, f3)
-        logits, aux = model(x, return_aux=True)
-    assert f1.shape == n1.shape == (2, channels, h_out, h_out)
-    assert f2.shape == n2.shape == (4, channels, h_out, half)
-    assert f3.shape == n3.shape == (8, channels, half, half)
-    assert logits.shape == (2, 2) and all(a.shape == (2, 2) for a in aux)
+    if model.active_paths == ALL_PATHS and model.neck is not None:
+        model.eval()
+        channels = model.config["feature_channels"]
+        h_out, half = 64, 32
+        x = torch.randint(0, 256, (2, 1, 256, 256), device=device).float()
+        with torch.no_grad():
+            feats = model.paths(x)
+            nout = model.neck(feats)
+            logits, aux = model(x, return_aux=True)
+        f1, f2, f3 = feats["macro"], feats["meso"], feats["micro"]
+        n1, n2, p3 = nout["macro"], nout["meso"], nout["micro"]
+        assert f1.shape == n1.shape == (2, channels, h_out, h_out)
+        assert f2.shape == n2.shape == (4, channels, h_out, half)
+        assert f3.shape == p3.shape == (8, channels, half, half)
+        assert logits.shape == (2, 2) and all(a.shape == (2, 2) for a in aux)
 
-    with torch.no_grad():
-        neck = model.neck.float()
-        g1, g2, g3 = (torch.randn_like(f.float()) for f in (f1, f2, f3))
-        base_out = neck(g1, g2, g3)
-        g1_mod = g1.clone()
-        g1_mod[..., :half] += 1.0
-        _, n2_new, n3_new = neck(g1_mod, g2, g3)
-        assert not torch.equal(n2_new[:2], base_out[1][:2]) and torch.equal(n2_new[2:], base_out[1][2:])
-        assert torch.equal(n3_new[2:4], base_out[2][2:4]) and torch.equal(n3_new[6:], base_out[2][6:])
-        g3_mod = g3.clone()
-        g3_mod[6:] += 1.0
-        n1_new, n2_new, _ = neck(g1, g2, g3_mod)
-        assert torch.equal(n2_new[:2], base_out[1][:2]) and not torch.equal(n2_new[2:], base_out[1][2:])
-        assert torch.equal(n1_new[..., :half], base_out[0][..., :half])
+        with torch.no_grad():
+            neck = model.neck.float()
+            g1, g2, g3 = (torch.randn_like(f.float()) for f in (f1, f2, f3))
+            base_out = neck({"macro": g1, "meso": g2, "micro": g3})
+            g1_mod = g1.clone()
+            g1_mod[..., :half] += 1.0
+            td_out = neck({"macro": g1_mod, "meso": g2, "micro": g3})
+            assert not torch.equal(td_out["meso"][:2], base_out["meso"][:2]) and torch.equal(td_out["meso"][2:], base_out["meso"][2:])
+            assert torch.equal(td_out["micro"][2:4], base_out["micro"][2:4]) and torch.equal(td_out["micro"][6:], base_out["micro"][6:])
+            g3_mod = g3.clone()
+            g3_mod[6:] += 1.0
+            bu_out = neck({"macro": g1, "meso": g2, "micro": g3_mod})
+            assert torch.equal(bu_out["meso"][:2], base_out["meso"][:2]) and not torch.equal(bu_out["meso"][2:], base_out["meso"][2:])
+            assert torch.equal(bu_out["macro"][..., :half], base_out["macro"][..., :half])
+        say("  Full 3-path TSS-StegNet shapes & region isolation verified.")
 
-    # 6. Training step gradient sanity check
-    model.train()
+    # 5. Sweep ALL 11 ablation variants
+    variants: list[tuple[tuple[str, ...], bool]] = [
+        (("macro",), False),
+        (("meso",), False),
+        (("micro",), False),
+        (("macro", "meso"), False),
+        (("macro", "meso"), True),
+        (("macro", "micro"), False),
+        (("macro", "micro"), True),
+        (("meso", "micro"), False),
+        (("meso", "micro"), True),
+        (("macro", "meso", "micro"), False),
+        (("macro", "meso", "micro"), True),
+    ]
     xb = torch.randint(0, 256, (batch_size, 1, 256, 256), device=device).float()
     yb = torch.arange(batch_size, device=device) % 2
-    logits, aux = model(xb, return_aux=True)
-    loss = F.cross_entropy(logits.float(), yb) + torch.stack([F.cross_entropy(a.float(), yb) for a in aux]).sum()
-    loss.backward()
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        assert p.grad is not None, f"Missing grad: {name}"
-        assert torch.isfinite(p.grad).all(), f"Non-finite grad: {name}"
-        assert float(p.grad.abs().sum()) > 0, f"Zero grad: {name}"
-    say(f"self_test PASS ({device}, srm={model.config['srm_init']}).")
+    for paths, use_bn in variants:
+        m = TSSStegNet(memory_saver="off", active_paths=paths, use_bineck=use_bn).to(device)
+        m.train()
+        logits, aux = m(xb, return_aux=True)
+        assert logits.shape == (batch_size, 2) and len(aux) == len(paths)
+        loss = F.cross_entropy(logits.float(), yb) + torch.stack([F.cross_entropy(a.float(), yb) for a in aux]).sum()
+        loss.backward()
+        for pname, param in m.named_parameters():
+            if not param.requires_grad:
+                continue
+            assert param.grad is not None, f"[{paths}, bineck={use_bn}] Missing grad: {pname}"
+            assert torch.isfinite(param.grad).all(), f"[{paths}, bineck={use_bn}] Non-finite grad: {pname}"
+            assert float(param.grad.abs().sum()) > 0, f"[{paths}, bineck={use_bn}] Zero grad: {pname}"
+        say(f"  PASS variant {str(paths):<30} bineck={str(use_bn):<5} infer={inference_parameters(m):>7,} gmac={estimate_gmacs(m):.3f}")
+        del m
+    say(f"self_test TSS-StegNet PASS ({device}, all 11 variants verified).")
     return model
 
 
